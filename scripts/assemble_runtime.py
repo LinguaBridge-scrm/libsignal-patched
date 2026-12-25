@@ -39,7 +39,7 @@ import sys
 import tarfile
 import zipfile
 
-# 技术验证用过的模块（signal-cli 0.14.9 的 jdeps 结果加上 jdk.crypto.ec、jdk.localedata 等运行时才用到的）
+# 技术验证用过的模块（signal-cli 0.14.10 的 jdeps 结果加上 jdk.crypto.ec、jdk.localedata 等运行时才用到的）
 MODULES = [
     "java.base", "java.desktop", "java.instrument", "java.management", "java.sql", "java.naming", "java.xml",
     "java.logging", "jdk.httpserver", "jdk.net", "jdk.security.auth", "jdk.unsupported", "jdk.crypto.ec",
@@ -285,7 +285,7 @@ def main():
                  "patched-jar", "native", "patch", "patch-commit", "natives-run", "libsignal-version", "libsignal-commit",
                  "signal-cli-commit", "license-dir"]:
         p.add_argument(f"--{name}", required=True)
-    p.add_argument("--patch-path", default="patches/libsignal-v0.103.0.patch", help="补丁在本仓库里的路径（写进 SOURCES.md）")
+    p.add_argument("--patch-path", default="patches/libsignal-v0.106.1.patch", help="补丁在本仓库里的路径（写进 SOURCES.md）")
     p.add_argument("--built-by", default="", help="组装这次运行时的工作流地址（写进 SOURCES.md）")
     a = p.parse_args()
     for stream in (sys.stdout, sys.stderr):  # Windows 机器的控制台默认不是 UTF-8

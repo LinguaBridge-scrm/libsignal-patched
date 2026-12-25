@@ -1,4 +1,4 @@
-# 补丁版 libsignal：编译 signal-cli 0.14.9 所用的 libsignal v0.103.0 JNI 原生库，换进 libsignal-client-0.103.0.jar。
+# 补丁版 libsignal：编译 signal-cli 0.14.10 所用的 libsignal v0.106.1 JNI 原生库，换进 libsignal-client-0.106.1.jar。
 # 补丁（patches/）只改网络层两处：所有代理都按 ProxyOnly 处理（代理断开或变慢时不回退直连）；
 # socks5 一律交给代理解析域名（本机不发 DNS 查询）。
 # 编译方式与官方 .github/workflows/jni_artifacts.yml 相同：java/build_jni.sh desktop（RUSTFLAGS、thin LTO、
@@ -26,11 +26,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  LIBSIGNAL_VERSION: 0.103.0
-  LIBSIGNAL_COMMIT: ba133bd3457f556fbf56db0a5ab985de0af79da6
-  PATCH_FILE: patches/libsignal-v0.103.0.patch
-  SIGNAL_CLI_VERSION: 0.14.9
-  SIGNAL_CLI_SHA256: c32b87f587198cbd277c9d71228716ee6047ee2b63e8e88728e8280d9407d65a
+  LIBSIGNAL_VERSION: 0.106.1
+  LIBSIGNAL_COMMIT: 904c8dc8216073b078a5f2f5090e3da8382e6a92
+  PATCH_FILE: patches/libsignal-v0.106.1.patch
+  SIGNAL_CLI_VERSION: 0.14.10
+  SIGNAL_CLI_SHA256: 706a57d9faae7525cf732936efdabf210146e3c83f9e8ae7e4e62f5946121c33
   CARGO_TERM_COLOR: always
 
 jobs:
