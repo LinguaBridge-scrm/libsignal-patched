@@ -1,0 +1,259 @@
+diff --git a/lib/src/main/java/org/asamk/signal/manager/helper/AttachmentHelper.java b/lib/src/main/java/org/asamk/signal/manager/helper/AttachmentHelper.java
+index f0aba31..b66592f 100644
+--- a/lib/src/main/java/org/asamk/signal/manager/helper/AttachmentHelper.java
++++ b/lib/src/main/java/org/asamk/signal/manager/helper/AttachmentHelper.java
+@@ -11,6 +11,7 @@ import org.asamk.signal.manager.util.IOUtils;
+ import org.asamk.signal.manager.util.MimeUtils;
+ import org.asamk.signal.manager.util.Utils;
+ import org.signal.libsignal.protocol.InvalidMessageException;
++import org.signal.network.exceptions.NonSuccessfulResponseCodeException;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ import org.whispersystems.signalservice.api.crypto.AttachmentCipherInputStream;
+@@ -29,6 +30,7 @@ import java.io.IOException;
+ import java.io.InputStream;
+ import java.io.OutputStream;
+ import java.nio.file.Files;
++import java.nio.file.NoSuchFileException;
+ import java.util.ArrayList;
+ import java.util.List;
+ import java.util.Optional;
+@@ -61,10 +63,40 @@ public class AttachmentHelper {
+         return attachmentStore.getAttachmentFile(pointer);
+     }
+ 
++    /**
++     * An attachment whose download failed when its message came in is downloaded now.
++     *
++     * @throws NoSuchFileException if the server doesn't have it anymore
++     */
+     public StreamDetails retrieveAttachment(final String id) throws IOException {
++        if (!attachmentStore.hasAttachment(id)) {
++            final var pointer = attachmentStore.retrieveAttachmentPointer(id);
++            if (pointer.isPresent()) {
++                downloadAttachmentAgain(id, pointer.get());
++            }
++        }
+         return attachmentStore.retrieveAttachment(id);
+     }
+ 
++    private void downloadAttachmentAgain(
++            final String id,
++            final SignalServiceAttachmentPointer pointer
++    ) throws IOException {
++        try {
++            attachmentStore.storeAttachment(id, outputStream -> this.retrieveAttachment(pointer, outputStream));
++        } catch (NonSuccessfulResponseCodeException e) {
++            // the oldest CDN answers 403 for what it doesn't have
++            if (e.code != 404 && e.code != 410 && !(e.code == 403 && pointer.getCdnNumber() == 0)) {
++                throw e;
++            }
++            attachmentStore.deleteAttachmentPointer(id);
++            final var gone = new NoSuchFileException(id, null, "HTTP " + e.code);
++            gone.initCause(e);
++            throw gone;
++        }
++        attachmentStore.deleteAttachmentPointer(id);
++    }
++
+     /**
+      * Prepares and uploads all attachments. I/O failures are reported as {@link AttachmentInvalidException}, so
+      * callers know that nothing has been sent yet. Attachments after the failing one are not uploaded.
+@@ -272,6 +304,11 @@ public class AttachmentHelper {
+             attachmentStore.storeAttachment(pointer, outputStream -> this.retrieveAttachment(pointer, outputStream));
+         } catch (IOException e) {
+             logger.warn("Failed to download attachment ({}), ignoring", pointer.getRemoteId(), e);
++            try {
++                attachmentStore.storeAttachmentPointer(pointer);
++            } catch (IOException | RuntimeException ex) {
++                logger.warn("Failed to keep the attachment pointer, ignoring: {}", ex.getMessage());
++            }
+         }
+     }
+ 
+diff --git a/lib/src/main/java/org/asamk/signal/manager/storage/AttachmentStore.java b/lib/src/main/java/org/asamk/signal/manager/storage/AttachmentStore.java
+index 44ea22d..c01d376 100644
+--- a/lib/src/main/java/org/asamk/signal/manager/storage/AttachmentStore.java
++++ b/lib/src/main/java/org/asamk/signal/manager/storage/AttachmentStore.java
+@@ -3,8 +3,10 @@ package org.asamk.signal.manager.storage;
+ import org.asamk.signal.manager.util.IOUtils;
+ import org.asamk.signal.manager.util.MimeUtils;
+ import org.asamk.signal.manager.util.Utils;
++import org.whispersystems.signalservice.api.InvalidMessageStructureException;
+ import org.whispersystems.signalservice.api.messages.SignalServiceAttachmentPointer;
+ import org.whispersystems.signalservice.api.messages.SignalServiceAttachmentRemoteId;
++import org.whispersystems.signalservice.api.util.AttachmentPointerUtil;
+ import org.whispersystems.signalservice.api.util.StreamDetails;
+ 
+ import java.io.File;
+@@ -14,9 +16,12 @@ import java.nio.file.AtomicMoveNotSupportedException;
+ import java.nio.file.Files;
+ import java.nio.file.StandardCopyOption;
+ import java.util.Optional;
++import java.util.regex.Pattern;
+ 
+ public class AttachmentStore {
+ 
++    private static final Pattern SAFE_EXTENSION = Pattern.compile("[A-Za-z0-9]{1,16}");
++
+     private final File attachmentsPath;
+ 
+     public AttachmentStore(final File attachmentsPath) {
+@@ -51,6 +56,45 @@ public class AttachmentStore {
+         return Utils.createStreamDetailsFromFile(attachmentFile);
+     }
+ 
++    public boolean hasAttachment(final String id) {
++        return new File(attachmentsPath, sanitizeId(id)).isFile();
++    }
++
++    public void storeAttachment(final String id, final AttachmentStorer storer) throws IOException {
++        storeAttachment(new File(attachmentsPath, sanitizeId(id)), storer);
++    }
++
++    /**
++     * Keeps what is needed to download an attachment later, beside the file it would have been.
++     */
++    public void storeAttachmentPointer(final SignalServiceAttachmentPointer pointer) throws IOException {
++        final var data = AttachmentPointerUtil.createAttachmentPointer(pointer).encode();
++        storeAttachment(getPointerFile(getAttachmentFile(pointer).getName()), output -> output.write(data));
++    }
++
++    /**
++     * @return the pointer of an attachment whose download failed, empty if there is none
++     */
++    public Optional<SignalServiceAttachmentPointer> retrieveAttachmentPointer(final String id) throws IOException {
++        final var file = getPointerFile(id);
++        if (!file.isFile()) {
++            return Optional.empty();
++        }
++        try {
++            return Optional.of(AttachmentPointerUtil.createSignalAttachmentPointer(Files.readAllBytes(file.toPath())));
++        } catch (InvalidMessageStructureException e) {
++            throw new IOException(e);
++        }
++    }
++
++    public void deleteAttachmentPointer(final String id) throws IOException {
++        Files.deleteIfExists(getPointerFile(id).toPath());
++    }
++
++    private File getPointerFile(final String id) {
++        return new File(attachmentsPath, sanitizeId(id) + ".pointer");
++    }
++
+     private void storeAttachment(final File attachmentFile, final AttachmentStorer storer) throws IOException {
+         createAttachmentsDir();
+         final var temporaryFile = Files.createTempFile(attachmentsPath.toPath(),
+@@ -103,6 +147,8 @@ public class AttachmentStore {
+     private static String getAttachmentExtension(final Optional<String> filename, final Optional<String> contentType) {
+         return filename.filter(f -> f.contains("."))
+                 .map(f -> f.substring(f.lastIndexOf(".") + 1))
++                // the sender chooses the name: only what is a file name everywhere may become part of the id
++                .filter(ext -> SAFE_EXTENSION.matcher(ext).matches())
+                 .or(() -> contentType.flatMap(MimeUtils::guessExtensionFromMimeType))
+                 .map(ext -> "." + ext)
+                 .orElse("");
+diff --git a/src/main/java/org/asamk/signal/commands/Commands.java b/src/main/java/org/asamk/signal/commands/Commands.java
+index a57c8c9..4388da9 100644
+--- a/src/main/java/org/asamk/signal/commands/Commands.java
++++ b/src/main/java/org/asamk/signal/commands/Commands.java
+@@ -15,6 +15,7 @@ public class Commands {
+         addCommand(new BlockCommand());
+         addCommand(new DaemonCommand());
+         addCommand(new DeleteLocalAccountDataCommand());
++        addCommand(new DownloadAttachmentCommand());
+         addCommand(new FinishChangeNumberCommand());
+         addCommand(new FinishLinkCommand());
+         addCommand(new HangupCallCommand());
+diff --git a/src/main/java/org/asamk/signal/commands/DownloadAttachmentCommand.java b/src/main/java/org/asamk/signal/commands/DownloadAttachmentCommand.java
+new file mode 100644
+index 0000000..ef42d31
+--- /dev/null
++++ b/src/main/java/org/asamk/signal/commands/DownloadAttachmentCommand.java
+@@ -0,0 +1,85 @@
++package org.asamk.signal.commands;
++
++import net.sourceforge.argparse4j.inf.Namespace;
++import net.sourceforge.argparse4j.inf.Subparser;
++
++import org.asamk.signal.commands.exceptions.CommandException;
++import org.asamk.signal.commands.exceptions.UserErrorException;
++import org.asamk.signal.manager.Manager;
++import org.asamk.signal.output.JsonWriter;
++import org.asamk.signal.output.OutputWriter;
++import org.asamk.signal.output.PlainTextWriter;
++
++import java.io.FileNotFoundException;
++import java.io.IOException;
++import java.nio.file.NoSuchFileException;
++import java.util.Map;
++import java.util.regex.Pattern;
++
++/**
++ * Downloads an attachment whose download failed when its message was received. The result has a status:
++ * <ul>
++ * <li>ok: the file is there, now or already before</li>
++ * <li>gone: the server doesn't have it anymore</li>
++ * <li>unknown: there is neither the file nor the pointer needed to download it</li>
++ * <li>failed: it may work later, reason says what went wrong</li>
++ * </ul>
++ */
++public class DownloadAttachmentCommand implements JsonRpcLocalCommand {
++
++    /** How NonSuccessfulResponseCodeException begins its message. */
++    private static final Pattern HTTP_STATUS = Pattern.compile("\\[(\\d{3})]");
++
++    @Override
++    public String getName() {
++        return "downloadAttachment";
++    }
++
++    @Override
++    public void attachToSubparser(final Subparser subparser) {
++        subparser.help("Download an attachment again whose download failed when it was received.");
++        subparser.addArgument("--id").required(true).help("The ID of the attachment file.");
++    }
++
++    @Override
++    public void handleCommand(
++            final Namespace ns,
++            final Manager m,
++            final OutputWriter outputWriter
++    ) throws CommandException {
++        final var id = ns.getString("id");
++        if (id == null) {
++            throw new UserErrorException("Missing attachment id parameter");
++        }
++
++        final var result = download(m, id);
++        switch (outputWriter) {
++            case PlainTextWriter writer -> writer.println("{}", result.get("status"));
++            case JsonWriter writer -> writer.write(result);
++        }
++    }
++
++    private static Map<String, String> download(final Manager m, final String id) {
++        try (final var ignored = m.retrieveAttachment(id)) {
++            return Map.of("status", "ok");
++        } catch (NoSuchFileException e) {
++            return Map.of("status", "gone");
++        } catch (FileNotFoundException e) {
++            return Map.of("status", "unknown");
++        } catch (IOException e) {
++            return Map.of("status", "failed", "reason", describe(e));
++        }
++    }
++
++    /**
++     * Without the messages of the exceptions, which may name files or hosts, except for an HTTP status.
++     */
++    private static String describe(final IOException e) {
++        Throwable cause = e;
++        while (cause.getCause() != null && cause.getCause() != cause) {
++            cause = cause.getCause();
++        }
++        final var status = HTTP_STATUS.matcher(String.valueOf(cause.getMessage()));
++        return cause.getClass().getSimpleName() + (status.lookingAt() ? " " + status.group(1) : "");
++    }
++}

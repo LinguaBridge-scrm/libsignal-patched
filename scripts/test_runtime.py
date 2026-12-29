@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """在本平台实测组装好的 Signal 运行时（runtime 工作流在 Windows、macOS 机器上各跑一次）。
 
-用法：test_runtime.py <运行时目录> --classes <Smoke.class、SqliteSmoke.class 所在目录> [--no-link]
+用法：test_runtime.py <运行时目录> --classes <Smoke、SqliteSmoke、AttachmentRetryTest 的类所在目录> [--no-link]
 
 先查二进制：macOS 包里的 Mach-O 全部只有 arm64，native/ 里的原生库只依赖系统库；Windows 原生库依赖的 VC 运行库都在
 jre/bin（加载 native/ 里的 dll 时按 java.exe 所在目录找依赖，干净的 Windows 上也能加载）。
@@ -13,7 +13,8 @@ jre/bin（加载 native/ 里的 dll 时按 java.exe 所在目录找依赖，干�
      按主机方式启动必须成功，且 -Xlog:library 记下加载的正是 native/ 里那个文件；
   3. SqliteSmoke：不给 jvmArgs 和 java.library.path 必须失败（jar 里没有原生库）；按主机方式启动必须成功，加载的是
      native/ 里那份，临时目录里什么也没解压；
-  4. 多账号 jsonRpc（不带 -a）下 startLink 拿到 sgnl://linkdevice 链接（不扫码；要能连上 Signal 服务器）。
+  4. AttachmentRetryTest：附件下载失败后能用 downloadAttachment 重新下载（signal-cli 的补丁在包里，不联网）；
+  5. 多账号 jsonRpc（不带 -a）下 startLink 拿到 sgnl://linkdevice 链接（不扫码；要能连上 Signal 服务器）。
 """
 
 import argparse
@@ -207,7 +208,13 @@ def main():
         if os.listdir(jtmp):
             fail(f"sqlite-jdbc 往临时目录解压了文件: {os.listdir(jtmp)}")
 
-        # 4. 多账号 jsonRpc 下 startLink
+        # 4. signal-cli 的附件补丁
+        code, out, err = run([*host, "-cp", smoke_cp, "AttachmentRetryTest"], cwd=tmp)
+        if code != 0 or "attachment retry OK" not in out:
+            fail(f"AttachmentRetryTest（exit {code}）: {out}{err}")
+        print(f"[test] AttachmentRetryTest: {out.count('ok: ')} 项通过")
+
+        # 5. 多账号 jsonRpc 下 startLink
         if not a.no_link:
             start_link(host, cp, os.path.join(tmp, "data"))
     finally:

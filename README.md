@@ -31,13 +31,19 @@ Patched libsignal v0.106.1 JNI libraries for signal-cli 0.14.10: a configured pr
 `signal-runtime-<版本>-<target>.tar.gz`（target 为 `win32-x64`、`darwin-arm64`），手动运行时勾选 release 会连同 `SHA256SUMS`
 发到 Release `signal-runtime-<版本>`。原生库取自 build 工作流某次成功运行的构件（默认 main 上最近一次），并核对补丁一致。
 
+signal-cli 也打了一个补丁（[signal-cli-patches/signal-cli-v0.14.10.patch](signal-cli-patches/signal-cli-v0.14.10.patch)，按 signal-cli 的 GPL-3.0 发布），工作流只重编改动的类：
+
+- 收消息时附件下载失败，原版只记一行警告，之后没有办法再下载。补丁把下载要用的凭据存成附件目录里的 `<附件 id>.pointer`，新增 JSON-RPC
+  命令 `downloadAttachment {id}`，返回 `{status: ok | gone | unknown | failed, reason?}`；下载成功或服务器上已经没有时删掉凭据。
+- 附件 id 的后缀取自对方给的文件名，补丁只接受字母和数字，其余按内容类型取。
+
 包内布局（[scripts/assemble_runtime.py](scripts/assemble_runtime.py)，NexaChat 按它找文件）：
 
 | 路径 | 内容 |
 |---|---|
 | `VERSION.json` | `{signalCli, libsignal, patchCommit, jre, target, jvmArgs}`；`jvmArgs` 是要追加在 `-cp` 之前的 JVM 参数，`${native}`、`${root}` 换成 `native/` 与包根目录的绝对路径 |
 | `jre/` | jlink 裁剪的 Temurin 25（模块和参数见脚本里的 `MODULES`、`JLINK_FLAGS`） |
-| `lib/` | signal-cli 发行包的全部 jar；libsignal-client 换成补丁版。jar 里不含任何原生库（libsignal-client、sqlite-jdbc 的都已删掉） |
+| `lib/` | signal-cli 发行包的全部 jar；libsignal-client 换成补丁版，signal-cli 自己的两个 jar 换上打过补丁的类（见下）。jar 里不含任何原生库（libsignal-client、sqlite-jdbc 的都已删掉） |
 | `native/` | 本平台的原生库，随应用签名：补丁版 libsignal（`signal_jni.dll` / `libsignal_jni.dylib`）和 sqlite-jdbc 自带的那份（`sqlitejdbc.dll` / `libsqlitejdbc.dylib`） |
 | `classpath.txt` | signal-cli 自带 `bin/signal-cli` 里 CLASSPATH 的顺序，一行一个 jar 文件名 |
 | `licenses/` | signal-cli（GPLv3）、libsignal（AGPLv3，含 Rust 依赖致谢）、sqlite-jdbc（Apache-2.0）、Temurin（GPLv2 + Classpath Exception）的许可证和 `SOURCES.md` |

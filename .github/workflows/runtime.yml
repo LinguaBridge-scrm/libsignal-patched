@@ -2,6 +2,8 @@
 # 为 win32-x64、darwin-arm64 各出一个 signal-runtime-<版本>-<target>.tar.gz（包内布局见 scripts/assemble_runtime.py）。
 # 原生库和补丁版 jar 取自 build.yml 某次成功运行的构件（输入 natives_run；留空 = main 上最近一次成功的运行，
 # 构件保留 90 天，过期了先重跑 build.yml），并核对那次运行用的补丁与本提交的 patches/ 相同。
+# signal-cli 自己的类按 signal-cli-patches/signal-cli-*.patch 改过（附件下载失败后能重新下载）：取上面那个提交的源码打补丁，只重编改动的
+# 文件，换进发行包的两个 jar。
 # 组装后在对应系统的机器上实测（scripts/test_runtime.py），启动方式与 NexaChat 主机相同（java.library.path=native 加 VERSION.json
 # 的 jvmArgs）：Mach-O 只有 arm64、Windows 原生库依赖的 VC 运行库在 jre/bin、signal-cli --version、libsignal 和 sqlite-jdbc 都只从
 # native/ 加载（jar 里没有原生库，也不解压到临时目录）、多账号 jsonRpc 下 startLink 拿到 sgnl:// 链接（不扫码）。
@@ -27,6 +29,8 @@ on:
       - scripts/test_runtime.py
       - scripts/Smoke.java
       - scripts/SqliteSmoke.java
+      - scripts/AttachmentRetryTest.java
+      - signal-cli-patches/signal-cli-*.patch
       - .github/workflows/runtime.yml
 
 permissions:
@@ -38,13 +42,14 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RUNTIME_VERSION: 0.14.10-1
+  RUNTIME_VERSION: 0.14.10-2
   SIGNAL_CLI_VERSION: 0.14.10
   SIGNAL_CLI_SHA256: 706a57d9faae7525cf732936efdabf210146e3c83f9e8ae7e4e62f5946121c33
   SIGNAL_CLI_COMMIT: 8890c1bb7fd266444e83f6c5a91a7d5b6095d2b3
   LIBSIGNAL_VERSION: 0.106.1
   LIBSIGNAL_COMMIT: 904c8dc8216073b078a5f2f5090e3da8382e6a92
   PATCH_FILE: patches/libsignal-v0.106.1.patch
+  SIGNAL_CLI_PATCH: signal-cli-patches/signal-cli-v0.14.10.patch
   JDK_SOURCE_URL: https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.4.1%2B1/OpenJDK25U-jdk-sources_25.0.4.1_1.tar.gz
   # 许可证：signal-cli、libsignal 的 LICENSE 和 libsignal-jni 的 Rust 依赖致谢，取自上面两个提交
   SIGNAL_CLI_LICENSE_SHA256: 8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903
@@ -155,6 +160,20 @@ jobs:
           gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n "native-${{ matrix.platform }}" -n "libsignal-client-$LIBSIGNAL_VERSION-patched" -D in/natives
           ls -lR in/natives
 
+      - name: 重编打过补丁的 signal-cli 类
+        run: |
+          git -c core.autocrlf=false init -q in/signal-cli-src
+          git -C in/signal-cli-src config core.autocrlf false
+          git -C in/signal-cli-src fetch -q --depth 1 https://github.com/AsamK/signal-cli "$SIGNAL_CLI_COMMIT"
+          git -C in/signal-cli-src checkout -q FETCH_HEAD
+          git -C in/signal-cli-src apply --index "$PWD/$SIGNAL_CLI_PATCH"
+          tar -xzf "in/signal-cli-$SIGNAL_CLI_VERSION.tar.gz" -C in
+          mkdir -p out/signal-cli-classes
+          (cd in/signal-cli-src && git diff --cached --name-only --diff-filter=AM -- '*.java') | sed 's|^|in/signal-cli-src/|' > in/changed.txt
+          cat in/changed.txt
+          "in/jdk/${{ matrix.jdk_home }}/bin/javac" -proc:none -encoding UTF-8 -cp "in/signal-cli-$SIGNAL_CLI_VERSION/lib/*" \
+            -d out/signal-cli-classes @in/changed.txt
+
       - name: 组装
         env:
           PATCH_COMMIT: ${{ needs.natives.outputs.patch_commit }}
@@ -169,6 +188,8 @@ jobs:
             --jdk "in/jdk/${{ matrix.jdk_home }}" --jdk-url "${{ matrix.jdk_url }}" --jdk-sha256 "${{ matrix.jdk_sha256 }}" \
             --jdk-source-url "$JDK_SOURCE_URL" \
             --signal-cli "in/signal-cli-$SIGNAL_CLI_VERSION.tar.gz" --signal-cli-commit "$SIGNAL_CLI_COMMIT" \
+            --signal-cli-patch "$SIGNAL_CLI_PATCH" --signal-cli-patch-path "$SIGNAL_CLI_PATCH" --signal-cli-classes out/signal-cli-classes \
+            --repo-commit "$GITHUB_SHA" \
             --patched-jar "in/natives/libsignal-client-$LIBSIGNAL_VERSION-patched/${{ matrix.platform }}/libsignal-client-$LIBSIGNAL_VERSION.jar" \
             --native "in/natives/native-${{ matrix.platform }}/${{ matrix.native }}" \
             --patch "$PATCH_FILE" --patch-path "$PATCH_FILE" --patch-commit "$PATCH_COMMIT" --natives-run "$RUN_URL" \
@@ -178,7 +199,7 @@ jobs:
 
       - name: 实测
         run: |
-          "in/jdk/${{ matrix.jdk_home }}/bin/javac" -cp "out/signal-runtime/lib/*" -d out/classes scripts/Smoke.java scripts/SqliteSmoke.java
+          "in/jdk/${{ matrix.jdk_home }}/bin/javac" -cp "out/signal-runtime/lib/*" -d out/classes scripts/Smoke.java scripts/SqliteSmoke.java scripts/AttachmentRetryTest.java
           python scripts/test_runtime.py out/signal-runtime --classes out/classes
 
       - name: 摘要
@@ -234,7 +255,7 @@ jobs:
           sha256sum "$tag"-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
           {
-            echo "NexaChat 客户端用的 Signal 运行时：signal-cli $SIGNAL_CLI_VERSION + Eclipse Temurin 25.0.4.1+1（jlink 裁剪）+ 补丁版 libsignal $LIBSIGNAL_VERSION 原生库。"
+            echo "NexaChat 客户端用的 Signal 运行时：signal-cli $SIGNAL_CLI_VERSION（附件可重新下载的补丁）+ Eclipse Temurin 25.0.4.1+1（jlink 裁剪）+ 补丁版 libsignal $LIBSIGNAL_VERSION 原生库。"
             echo
             echo "- 原生库：$RUN_URL"
             echo "- 组装与实测：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID（提交 $GITHUB_SHA）"

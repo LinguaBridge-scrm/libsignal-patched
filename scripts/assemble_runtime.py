@@ -5,7 +5,8 @@
 用法：
   assemble_runtime.py --target <win32-x64|darwin-arm64> --version <包版本> --out <目录> --tar <tar.gz>
       --jdk <JDK 目录> --jdk-url <下载地址> --jdk-sha256 <hex> --jdk-source-url <源码包地址>
-      --signal-cli <signal-cli-<版本>.tar.gz> --patched-jar <本平台补丁版 libsignal-client jar>
+      --signal-cli <signal-cli-<版本>.tar.gz> --signal-cli-patch <补丁文件> --signal-cli-classes <打补丁后重编的类所在目录>
+      --patched-jar <本平台补丁版 libsignal-client jar>
       --native <补丁版原生库> --patch <补丁文件> --patch-commit <本仓库提交> --natives-run <编译原生库的运行地址>
       --libsignal-version <版本> --libsignal-commit <提交> --signal-cli-commit <提交>
       --license-dir <目录：signal-cli-LICENSE、libsignal-LICENSE、libsignal-acknowledgments.md> [--built-by <地址>]
@@ -14,7 +15,8 @@
   VERSION.json    {signalCli, libsignal, patchCommit, jre, target, jvmArgs}。jvmArgs 是主机追加在固定 JVM 参数之后、-cp 之前的
                   额外参数，占位符 ${native}、${root} 由主机换成 native/ 与运行时根目录的绝对路径
   jre/            jlink 裁剪的 Temurin（符号链接一律换成文件副本）
-  lib/            signal-cli 发行包的全部 jar；libsignal-client 换成补丁版。libsignal-client 和 sqlite-jdbc 里的原生库全部删掉，
+  lib/            signal-cli 发行包的全部 jar；libsignal-client 换成补丁版，signal-cli 自己的两个 jar 换上打过补丁的类
+                  （附件下载失败后能重新下载）。libsignal-client 和 sqlite-jdbc 里的原生库全部删掉，
                   lib/ 里不含任何原生代码（Mac 公证会检查 jar 里的 Mach-O）
   native/         本平台的原生库，随应用一起签名：补丁版 libsignal（signal_jni.dll / libsignal_jni.dylib，经 java.library.path
                   加载）和 sqlite-jdbc 自带的那份（sqlitejdbc.dll / libsqlitejdbc.dylib，经 jvmArgs 里的 org.sqlite.lib.path、
@@ -102,6 +104,50 @@ def rewrite_jar(data, out_path, keep):
             dst.writestr(info, src.read(info))
             info.external_attr = attr
     return dropped
+
+
+def patched_classes(root):
+    """重编的类：{jar 里的路径: 内容}。"""
+    out = {}
+    for dirpath, _, filenames in os.walk(root):
+        for n in filenames:
+            if not n.endswith(".class"):
+                die(f"{root} 里有类文件以外的东西：{n}")
+            path = os.path.join(dirpath, n)
+            with open(path, "rb") as f:
+                out[os.path.relpath(path, root).replace(os.sep, "/")] = f.read()
+    if not out:
+        die(f"{root} 里没有类文件")
+    return out
+
+
+def outer_class(name):
+    return re.sub(r"(\$[^/]*)?\.class$", "", name)
+
+
+def replace_classes(data, out_path, classes):
+    """把 classes 换进 jar：原有的在原位置替换（内部类跟着外部类一起换），新增的放在最后，其余条目不变。"""
+    left = dict(sorted(classes.items()))
+    outers = {outer_class(n) for n in classes}
+    with zipfile.ZipFile(io.BytesIO(data)) as src, zipfile.ZipFile(out_path, "w") as dst:
+        stamp = src.infolist()[0].date_time
+        for info in src.infolist():
+            name = info.filename
+            if name.endswith(".class") and outer_class(name) in outers:
+                if name in left:
+                    attr = info.external_attr
+                    dst.writestr(info, left.pop(name))
+                    info.external_attr = attr
+                continue
+            attr = info.external_attr
+            dst.writestr(info, src.read(info))
+            info.external_attr = attr
+        for name, body in left.items():
+            info = zipfile.ZipInfo(name, stamp)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            dst.writestr(info, body)
+    return sorted(left)
 
 
 def java_entries(data):
@@ -203,7 +249,11 @@ def sources_md(a, info):
         f"- Source: https://github.com/AsamK/signal-cli/tree/v{info['signalCli']} (commit {a.signal_cli_commit}).",
         f"- Binary release used: https://github.com/AsamK/signal-cli/releases/download/v{info['signalCli']}/"
         f"signal-cli-{info['signalCli']}.tar.gz (SHA-256 {info['signalCliSha256']}).",
-        "- signal-cli itself is unchanged. `lib/` holds every jar of that release, byte for byte, except:",
+        f"- Patch: https://github.com/LinguaBridge-scrm/libsignal-patched/blob/{info['repoCommit']}/{a.signal_cli_patch_path}",
+        f"  (SHA-256 {info['signalCliPatchSha256']}). An attachment whose download failed can be downloaded again (command",
+        "  `downloadAttachment`), and the extension of an attachment id holds letters and digits only.",
+        "- `lib/` holds every jar of that release, byte for byte, except:",
+        f"  - `{info['cliJar']}` and `{info['cliLibJar']}`: the classes the patch changes, compiled from the patched source;",
         f"  - `libsignal-client-{info['libsignal']}.jar`: the patched build below with all native libraries removed; "
         f"libsignal loads `native/{t['native']}` through `java.library.path` instead;",
         f"  - `{info['sqliteJar']}`: all native libraries removed; the one for this platform (`{t['sqlite']}{t['sqlite_native']}`,",
@@ -282,10 +332,13 @@ def dir_bytes(path):
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     for name in ["target", "version", "out", "tar", "jdk", "jdk-url", "jdk-sha256", "jdk-source-url", "signal-cli",
+                 "signal-cli-patch", "signal-cli-classes",
                  "patched-jar", "native", "patch", "patch-commit", "natives-run", "libsignal-version", "libsignal-commit",
                  "signal-cli-commit", "license-dir"]:
         p.add_argument(f"--{name}", required=True)
     p.add_argument("--patch-path", default="patches/libsignal-v0.106.1.patch", help="补丁在本仓库里的路径（写进 SOURCES.md）")
+    p.add_argument("--signal-cli-patch-path", default="signal-cli-patches/signal-cli-v0.14.10.patch", help="signal-cli 补丁在本仓库里的路径（写进 SOURCES.md）")
+    p.add_argument("--repo-commit", default="main", help="组装所用的本仓库提交（写进 SOURCES.md）")
     p.add_argument("--built-by", default="", help="组装这次运行时的工作流地址（写进 SOURCES.md）")
     a = p.parse_args()
     for stream in (sys.stdout, sys.stderr):  # Windows 机器的控制台默认不是 UTF-8
@@ -323,9 +376,22 @@ def main():
     sqlite_jars = [n for n in order if n.startswith("sqlite-jdbc-")]
     if len(sqlite_jars) != 1:
         die(f"应有且只有一个 sqlite-jdbc jar：{sqlite_jars}")
+    cli_jar, cli_lib_jar = f"signal-cli-{signal_cli_version}.jar", f"libsignal-cli-{signal_cli_version}.jar"
+    classes = patched_classes(a.signal_cli_classes)
+    per_jar = {cli_jar: {}, cli_lib_jar: {}}
+    for cls, body in classes.items():
+        if not cls.startswith("org/asamk/"):
+            die(f"补丁只能改 signal-cli 自己的类：{cls}")
+        per_jar[cli_lib_jar if cls.startswith("org/asamk/signal/manager/") else cli_jar][cls] = body
+    for name, own in per_jar.items():
+        if name not in jars or not own:
+            die(f"{name} 不在 lib/ 里，或没有要换进去的类")
     for name in order:
         dst = os.path.join(lib_dir, name)
-        if name == libsignal_jar:
+        if name in per_jar:
+            added = replace_classes(jars[name], dst, per_jar[name])
+            print(f"[assemble] lib/{name}: 换上 {len(per_jar[name])} 个打过补丁的类，其中新增 {', '.join(added) or '无'}")
+        elif name == libsignal_jar:
             dropped = rewrite_jar(patched, dst, lambda n: not is_native(n))
             print(f"[assemble] lib/{name}: 补丁版，删掉原生库 {', '.join(dropped)}")
         elif name == sqlite_jars[0]:
@@ -407,6 +473,10 @@ def main():
     info = {
         "signalCli": signal_cli_version,
         "signalCliSha256": sha256_file(a.signal_cli),
+        "signalCliPatchSha256": sha256_file(a.signal_cli_patch),
+        "repoCommit": a.repo_commit,
+        "cliJar": cli_jar,
+        "cliLibJar": cli_lib_jar,
         "libsignal": a.libsignal_version,
         "patchSha256": sha256_file(a.patch),
         "nativeSha256": native_sha,
